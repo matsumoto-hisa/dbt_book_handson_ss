@@ -1,96 +1,121 @@
-"""第 2 章ハンズオン用 raw データロードスクリプト。
+"""第 2 章ハンズオン用 raw データロードスクリプト（SQL Server 版）。
 
 処理の流れ:
-    1. Jaffle Shop の raw CSV を jaffle-data/ にダウンロード (既に存在する場合はスキップ)
-    2. CloudFormation スタック `dbt-book-ch2` の Outputs から S3 バケット名・
-        IAM ロール ARN・Workgroup 名を取得
-    3. jaffle-data/ 配下の CSV を s3://<バケット>/raw/ にアップロード
-    4. Redshift Data API で CREATE SCHEMA / DROP TABLE / CREATE TABLE / COPY を
-        一括発行し、raw_customers / raw_orders / raw_items テーブルを作成
-    5. ステートメントの完了を待機
+    1. Jaffle Shop の raw CSV を jaffle-data/ にダウンロード（既に存在する場合はスキップ）
+    2. ローカルの SQL Server に接続
+    3. jaffle_shop_ch2_raw スキーマに raw_customers / raw_orders / raw_items を再作成
+    4. CSV を読み込んで一括 INSERT
+
+書籍本編（Redshift 版）との違い:
+    本編は CloudFormation で建てた S3 バケットへ CSV を上げ、Redshift Data API から
+    COPY コマンドで取り込む。SQL Server 版はクラウドを使わないため、
+    CSV を直接読んで INSERT する。投入されるデータは本編とまったく同じ。
 
 前提:
-    - CloudFormation スタック (redshift-serverless.yaml) がデプロイ済みであること
-    - 環境変数 AWS_PROFILE が dbt-book など適切なプロファイルを指していること
-        (デフォルトプロファイルを使う場合は AWS_PROFILE 未設定で OK)
+    - docker compose up -d で SQL Server が起動していること
+    - ホスト側に ODBC ドライバが入っていること
+        brew install unixodbc
+        HOMEBREW_ACCEPT_EULA=Y brew install microsoft/mssql-release/msodbcsql18
 
-実行方法 (chapter2 ディレクトリ直下から)::
+実行方法（chapter2 ディレクトリ直下から）::
 
     uv run python utils/load_raw_data.py
 """
 
 from __future__ import annotations
 
+import csv
 import sys
-import time
 import urllib.request
+from datetime import datetime
 from pathlib import Path
 
-# このスクリプトを直接実行した場合でも `_common` を import できるよう、
-# utils/ ディレクトリを sys.path に追加する。
-_UTILS_DIR = Path(__file__).resolve().parent
-if str(_UTILS_DIR) not in sys.path:
-    sys.path.insert(0, str(_UTILS_DIR))
-
-from _common import (  # noqa: E402
-    ensure_default_region,
-    get_stack_outputs,
-    green,
-    make_client,
-    print_step,
-    red,
-)
+import pyodbc
 
 # ---------------------------------------------------------------------------
 # 定数
 # ---------------------------------------------------------------------------
 
-STACK_NAME = "dbt-book-ch2"
 SCHEMA_NAME = "jaffle_shop_ch2_raw"
 
-CH2_DIR = _UTILS_DIR.parent
+CH2_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = CH2_DIR / "jaffle-data"
 
 JAFFLE_BASE_URL = "https://raw.githubusercontent.com/dbt-labs/jaffle-shop/main/seeds/jaffle-data"
 CSV_FILES = ("raw_customers.csv", "raw_orders.csv", "raw_items.csv")
 
-# CREATE TABLE 定義 (COPY で読み込む raw テーブルのスキーマ)。
+# 接続情報。compose.yml の設定と対応している。
+CONNECTION = (
+    "DRIVER={ODBC Driver 18 for SQL Server};"
+    "SERVER=localhost,1436;"
+    "DATABASE=dbt_demo;"
+    "UID=dbt_user;"
+    "PWD=dbtP@ssw0rd!;"
+    # ローカルコンテナは自己署名証明書のため、Driver 18 の既定（Encrypt=yes）のままだと
+    # 証明書検証で必ず失敗する。ローカル限定で信頼する。
+    "Encrypt=yes;TrustServerCertificate=yes;"
+)
+
+# raw テーブルの定義。
+# 文字列はすべて NVARCHAR にしている。N を付けないリテラルや VARCHAR 列は
+# データベースの既定コードページで解釈され、表現できない文字が黙って '?' になるため。
 TABLE_DDLS: dict[str, str] = {
     "raw_customers": (
         "CREATE TABLE {schema}.raw_customers ("
-        "  id   VARCHAR(36),"
-        "  name VARCHAR(200)"
+        "  id   NVARCHAR(36),"
+        "  name NVARCHAR(200)"
         ")"
     ),
     "raw_orders": (
         "CREATE TABLE {schema}.raw_orders ("
-        "  id          VARCHAR(36),"
-        "  customer    VARCHAR(36),"
-        "  ordered_at  TIMESTAMP,"
-        "  store_id    VARCHAR(36),"
-        "  subtotal    INTEGER,"
-        "  tax_paid    INTEGER,"
-        "  order_total INTEGER"
+        "  id          NVARCHAR(36),"
+        "  customer    NVARCHAR(36),"
+        "  ordered_at  DATETIME2,"
+        "  store_id    NVARCHAR(36),"
+        "  subtotal    INT,"
+        "  tax_paid    INT,"
+        "  order_total INT"
         ")"
     ),
     "raw_items": (
         "CREATE TABLE {schema}.raw_items ("
-        "  id       VARCHAR(36),"
-        "  order_id VARCHAR(36),"
-        "  sku      VARCHAR(20)"
+        "  id       NVARCHAR(36),"
+        "  order_id NVARCHAR(36),"
+        "  sku      NVARCHAR(20)"
         ")"
     ),
 }
 
-# COPY コマンドテンプレート。TIMEFORMAT は raw_orders のみで必要。
-COPY_TEMPLATE = (
-    "COPY {schema}.{table} "
-    "FROM 's3://{bucket}/raw/{table}.csv' "
-    "IAM_ROLE '{role_arn}' "
-    "FORMAT AS CSV "
-    "IGNOREHEADER 1"
-)
-COPY_TEMPLATE_ORDERS = COPY_TEMPLATE + " TIMEFORMAT 'auto'"
+# CSV の列順（ヘッダーと一致させる）
+TABLE_COLUMNS: dict[str, tuple[str, ...]] = {
+    "raw_customers": ("id", "name"),
+    "raw_orders": ("id", "customer", "ordered_at", "store_id", "subtotal", "tax_paid", "order_total"),
+    "raw_items": ("id", "order_id", "sku"),
+}
+
+# 整数として投入する列（CSV は全て文字列で読まれるため明示的に変換する）
+INT_COLUMNS = {"subtotal", "tax_paid", "order_total"}
+
+# 日時として投入する列。
+# CSV は '2024-09-01T15:01:00' という ISO 8601 形式で、日付と時刻の区切りが 'T' になっている。
+# この文字列をそのまま DATETIME2 列へ渡すと ODBC ドライバが解釈できず
+# 「Invalid character value for cast specification」で失敗するため、
+# Python 側で datetime に変換してから渡す。
+DATETIME_COLUMNS = {"ordered_at"}
+
+BATCH_SIZE = 1000
+
+
+def green(text: str) -> str:
+    return f"\033[32m{text}\033[0m"
+
+
+def red(text: str) -> str:
+    return f"\033[31m{text}\033[0m"
+
+
+def print_step(text: str) -> None:
+    print(f"\n>>> {text}")
 
 
 # ---------------------------------------------------------------------------
@@ -113,97 +138,69 @@ def download_csv_files() -> None:
             f.write(resp.read())
 
 
-def upload_csv_files(s3, bucket: str) -> None:
-    """jaffle-data/*.csv を s3://<bucket>/raw/ にアップロードする。"""
-    print_step(f"CSV を s3://{bucket}/raw/ にアップロード")
-    for fname in CSV_FILES:
-        src = DATA_DIR / fname
-        key = f"raw/{fname}"
-        print(f"  {fname} -> s3://{bucket}/{key}")
-        s3.upload_file(str(src), bucket, key)
+def connect() -> pyodbc.Connection:
+    print_step("SQL Server に接続")
+    try:
+        conn = pyodbc.connect(CONNECTION, autocommit=False)
+    except pyodbc.Error as e:
+        print(red("  SQL Server に接続できませんでした。"))
+        print(red(f"    {e}"))
+        print("  確認事項:")
+        print("    - docker compose ps で sqlserver が healthy になっているか")
+        print("    - docker compose logs mssql-init で初期化が完了しているか")
+        print("    - ODBC Driver 18 for SQL Server がホストに入っているか")
+        raise SystemExit(1)
+    print(green("  接続しました"))
+    return conn
 
 
-def _run_redshift_statement(
-    redshift_data,
-    workgroup: str,
-    database: str,
-    sql: str,
-    poll_interval: float = 3.0,
-) -> None:
-    """Redshift Data API で SQL を実行し、FINISHED になるまでポーリングする。"""
-    resp = redshift_data.execute_statement(
-        WorkgroupName=workgroup,
-        Database=database,
-        Sql=sql,
+def load_table(conn: pyodbc.Connection, table: str) -> int:
+    """CSV を読み込んでテーブルを再作成し、行を投入する。"""
+    columns = TABLE_COLUMNS[table]
+    csv_path = DATA_DIR / f"{table}.csv"
+
+    cur = conn.cursor()
+    cur.execute(f"DROP TABLE IF EXISTS {SCHEMA_NAME}.{table}")
+    cur.execute(TABLE_DDLS[table].format(schema=SCHEMA_NAME))
+
+    placeholders = ", ".join("?" for _ in columns)
+    insert_sql = (
+        f"INSERT INTO {SCHEMA_NAME}.{table} ({', '.join(columns)}) VALUES ({placeholders})"
     )
-    statement_id = resp["Id"]
-    print(f"  StatementId: {statement_id}")
+    # 1 行ずつ往復すると数万行で極端に遅くなるためまとめて送る
+    cur.fast_executemany = True
 
-    while True:
-        desc = redshift_data.describe_statement(Id=statement_id)
-        status = desc["Status"]
-        if status == "FINISHED":
-            return
-        if status in ("FAILED", "ABORTED"):
-            error = desc.get("Error", "") or ""
-            print(red(f"  Redshift Data API がエラーで終了しました: {status}"))
-            if error:
-                print(red(f"    {error}"))
-            raise SystemExit(1)
-        # PICKED / STARTED / SUBMITTED などは進行中
-        time.sleep(poll_interval)
+    total = 0
+    with csv_path.open(newline="", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        missing = set(columns) - set(reader.fieldnames or [])
+        if missing:
+            raise SystemExit(red(f"  {csv_path.name} に列が見つかりません: {sorted(missing)}"))
 
+        batch: list[tuple] = []
+        for row in reader:
+            values = []
+            for col in columns:
+                raw = row[col]
+                if raw == "":
+                    values.append(None)
+                elif col in INT_COLUMNS:
+                    values.append(int(raw))
+                elif col in DATETIME_COLUMNS:
+                    values.append(datetime.fromisoformat(raw))
+                else:
+                    values.append(raw)
+            batch.append(tuple(values))
+            if len(batch) >= BATCH_SIZE:
+                cur.executemany(insert_sql, batch)
+                total += len(batch)
+                batch.clear()
+        if batch:
+            cur.executemany(insert_sql, batch)
+            total += len(batch)
 
-def load_raw_tables(
-    redshift_data,
-    workgroup: str,
-    database: str,
-    bucket: str,
-    role_arn: str,
-) -> None:
-    """CREATE SCHEMA / DROP TABLE / CREATE TABLE / COPY をまとめて実行する。
-
-    Redshift Data API は 1 リクエストあたり単一の SQL 文しか受け付けないため、
-    テーブルごとに 3 ステートメント (DROP + CREATE + COPY) を順に発行する。
-    """
-    print_step("Redshift Data API で CREATE + COPY を発行")
-
-    # スキーマ作成 (存在すればスキップ)
-    _run_redshift_statement(
-        redshift_data,
-        workgroup,
-        database,
-        f"CREATE SCHEMA IF NOT EXISTS {SCHEMA_NAME}",
-    )
-    print(green(f"  スキーマ {SCHEMA_NAME} を準備しました"))
-
-    # 各テーブルの再作成 + COPY
-    for table, ddl_template in TABLE_DDLS.items():
-        print(f"  テーブル {table} を再作成中...")
-        # DROP TABLE IF EXISTS
-        _run_redshift_statement(
-            redshift_data,
-            workgroup,
-            database,
-            f"DROP TABLE IF EXISTS {SCHEMA_NAME}.{table}",
-        )
-        # CREATE TABLE
-        _run_redshift_statement(
-            redshift_data,
-            workgroup,
-            database,
-            ddl_template.format(schema=SCHEMA_NAME),
-        )
-        # COPY
-        copy_template = COPY_TEMPLATE_ORDERS if table == "raw_orders" else COPY_TEMPLATE
-        copy_sql = copy_template.format(
-            schema=SCHEMA_NAME,
-            table=table,
-            bucket=bucket,
-            role_arn=role_arn,
-        )
-        _run_redshift_statement(redshift_data, workgroup, database, copy_sql)
-        print(green(f"  {SCHEMA_NAME}.{table} をロードしました"))
+    conn.commit()
+    return total
 
 
 # ---------------------------------------------------------------------------
@@ -212,40 +209,28 @@ def load_raw_tables(
 
 
 def main() -> int:
-    region = ensure_default_region()
-
-    cfn = make_client("cloudformation")
-    s3 = make_client("s3")
-    redshift_data = make_client("redshift-data")
-
     print("=" * 52)
-    print("第 2 章 raw データロード")
-    print(f"  スタック: {STACK_NAME}")
-    print(f"  リージョン: {region}")
+    print("第 2 章 raw データロード（SQL Server）")
+    print("  接続先: localhost,1436 / dbt_demo")
     print(f"  スキーマ: {SCHEMA_NAME}")
     print("=" * 52)
 
-    print_step("CloudFormation スタックの Outputs を取得")
-    outputs = get_stack_outputs(cfn, STACK_NAME)
-    bucket = outputs["LandingBucketName"]
-    role_arn = outputs["RedshiftS3RoleArn"]
-    workgroup = outputs["RedshiftWorkgroupName"]
-    database = outputs["RedshiftDatabaseName"]
-    print(f"  S3 バケット: {bucket}")
-    print(f"  Redshift S3 ロール: {role_arn}")
-    print(f"  Workgroup: {workgroup}")
-    print(f"  データベース: {database}")
-
     download_csv_files()
-    upload_csv_files(s3, bucket)
-    load_raw_tables(redshift_data, workgroup, database, bucket, role_arn)
+
+    conn = connect()
+    try:
+        print_step("raw テーブルを再作成して投入")
+        for table in TABLE_DDLS:
+            count = load_table(conn, table)
+            print(green(f"  {SCHEMA_NAME}.{table} に {count} 行投入しました"))
+    finally:
+        conn.close()
 
     print()
     print("=" * 52)
     print(green("raw データのロードが完了しました。"))
-    print(f"  {SCHEMA_NAME}.raw_customers")
-    print(f"  {SCHEMA_NAME}.raw_orders")
-    print(f"  {SCHEMA_NAME}.raw_items")
+    for table in TABLE_DDLS:
+        print(f"  {SCHEMA_NAME}.{table}")
     print("=" * 52)
     return 0
 

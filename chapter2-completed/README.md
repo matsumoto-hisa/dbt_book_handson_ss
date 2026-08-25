@@ -2,25 +2,22 @@
 
 ## 概要
 
-第 2 章のハンズオンの完成済みプロジェクトです。source 定義、staging / marts の各モデル、マクロ、マテリアライゼーション設定がすべて含まれています。1 からプロジェクトを構築せずに、`uv sync` で依存を入れて Redshift Serverless 上でモデルをビルドすることだけを目的とした最小手順をまとめています。
+第 2 章のハンズオンの完成済みプロジェクトです。source 定義、staging / marts の各モデル、マクロ、マテリアライゼーション設定がすべて含まれています。1 からプロジェクトを構築せずに、`uv sync` で依存を入れてモデルをビルドすることだけを目的とした最小手順をまとめています。
 
-データウェアハウスには Amazon Redshift Serverless を使用し、`dbt-redshift` adapter から IAM 認証で接続します。raw データ（`raw_customers` / `raw_orders` / `raw_items`）は、S3 にアップロードしたうえで Redshift Serverless に `COPY` コマンドでロードします。
+データウェアハウスには **ローカルの Docker 上で動く Microsoft SQL Server 2022** を使用し、`dbt-sqlserver` adapter から接続します。raw データ（`raw_customers` / `raw_orders` / `raw_items`）は、[`chapter2/`](../chapter2/README.md) の `utils/load_raw_data.py` で投入します。
+
+> [!NOTE]
+> 書籍本編では Amazon Redshift Serverless を使いますが、本リポジトリは
+> **社内の Windows Server + SQL Server 運用を見据え、クラウドを使わずローカルで完結する構成**に
+> 差し替えています。AWS アカウントは不要です。投入されるデータと dbt の学習内容は書籍と同じです。
 
 各手順やモデルの解説は書籍本編を参照してください。`dbt init` からモデルの作成までを自分の手で進めたい場合は、[`chapter2/`](../chapter2/README.md) を参照してください。
 
 ## 構成
 
-このディレクトリには、第 2 章の完成済みプロジェクト一式が含まれています。
-
 ```
 chapter2-completed/
 ├── README.md
-├── cloudformation/
-│   └── redshift-serverless.yaml    # 第 2 章用の AWS リソース（Redshift Serverless / S3 バケット / VPC など）
-├── utils/                          # raw データのロードと AWS リソース削除用スクリプト
-│   ├── load_raw_data.py            # Jaffle Shop の CSV を取得し、S3 経由で Redshift に COPY ロード
-│   ├── delete_resources.py         # CloudFormation スタックと関連リソースを一括削除
-│   └── _common.py                  # 上記スクリプトで共通に使うヘルパー
 ├── pyproject.toml                  # uv プロジェクトの定義
 ├── uv.lock                         # 依存パッケージのロック
 ├── .python-version                 # 使用する Python バージョン
@@ -45,138 +42,115 @@ chapter2-completed/
                 └── orders.sql
 ```
 
-このプロジェクトの `profiles.yml` は、接続先ホスト名を環境変数 `DBT_REDSHIFT_HOST` から、AWS プロファイルを `AWS_PROFILE` から読み取ります。値は `dbt_project/.env.sample` を基に用意する `.env` にまとめます。
+SQL Server の起動と raw データの投入は [`chapter2/`](../chapter2/README.md) 側の資材を使います（このディレクトリには Compose 定義を置いていません）。
 
 > [!NOTE]
-> 書籍本編では、`dbt init` が生成する `~/.dbt/profiles.yml` をそのまま使います。一方この完成済みプロジェクトでは、接続設定をプロジェクトと一緒に配布できるよう、`profiles.yml` を `dbt_project/` 配下に置いています。ホスト名や AWS プロファイル名は直接書かず、`env_var()` で `.env` から読み込む構成です。この構成の考え方は、書籍本編の「profiles.yml の配置」コラムで説明しています。`.env.sample` はその設定値の雛形で、手順 3 でコピーして `.env` を作成します。
+> 書籍本編では、`dbt init` が生成する `~/.dbt/profiles.yml` をそのまま使います。一方この完成済みプロジェクトでは、接続設定をプロジェクトと一緒に配布できるよう、`profiles.yml` を `dbt_project/` 配下に置いています。この構成の考え方は、書籍本編の「profiles.yml の配置」コラムで説明しています。
+>
+> `profiles.yml` には `dev`（ローカルの Docker）と `prod`（社内の Windows サーバ）の 2 つのターゲットを用意しています。**モデルは一切変えず、接続先だけを環境変数で差し替える**構成です。`.env.sample` はその環境変数の雛形です。
 
 ## 前提条件
 
-uv・AWS CLI のインストール、`dbt-book` プロファイルの作成、環境変数 `AWS_PROFILE` と `AWS_DEFAULT_REGION` の設定は、[ハンズオン共通のセットアップ](../README.md#共通の前提条件)にまとめています。まだの場合は先に済ませてください。
-以降のコマンドは `AWS_PROFILE=dbt-book`、`AWS_DEFAULT_REGION=ap-northeast-1` を設定した状態で実行します（未設定なら共通のセットアップを参照）。
+**Docker と ODBC ドライバ**が必要です。Apple Silicon の Mac では **Docker Desktop の Rosetta 有効化が必須**です。詳細は [`chapter2/README.md` の「前提条件」](../chapter2/README.md#前提条件)を参照してください。
+
+uv のインストールは[ハンズオン共通のセットアップ](../README.md#共通の前提条件)にまとめています。
 
 以降では、特に断りがない限り本ディレクトリ（`chapter2-completed/`）直下でコマンドを実行します。
 
-## 1. CloudFormation スタックのデプロイ
+## 1. SQL Server の起動と raw データの投入
 
-ローカル PC のグローバル IP を確認し、その CIDR を `AllowedCidrIp` パラメータに渡してデプロイします。
-
-```sh
-# macOS / Linux
-MY_IP=$(curl -s https://checkip.amazonaws.com)
-echo "${MY_IP}"
-
-aws cloudformation deploy \
-  --template-file cloudformation/redshift-serverless.yaml \
-  --stack-name dbt-book-ch2 \
-  --capabilities CAPABILITY_NAMED_IAM \
-  --parameter-overrides AllowedCidrIp="${MY_IP}/32"
-```
-
-```powershell
-# Windows (PowerShell)
-$MY_IP = (Invoke-RestMethod -Uri https://checkip.amazonaws.com).Trim()
-Write-Host $MY_IP
-
-aws cloudformation deploy `
-  --template-file cloudformation/redshift-serverless.yaml `
-  --stack-name dbt-book-ch2 `
-  --capabilities CAPABILITY_NAMED_IAM `
-  --parameter-overrides AllowedCidrIp="$MY_IP/32"
-```
-
-> [!NOTE]
-> 本ハンズオンでは学習効率を優先し、Redshift Serverless をパブリックサブネットに配置して、グローバル IP からポート 5439 への接続を許可しています。実運用では、Redshift Serverless をプライベートサブネットに配置し、踏み台サーバーや VPN / Direct Connect、または同一 VPC 内の dbt 実行基盤（ECS / CodeBuild / Airflow など）からのみアクセスを許可する構成が一般的です。
-
-スタックの作成には 5〜10 分ほどかかります。完了したら、出力値を確認します。手順 3 で `.env` に設定する `RedshiftEndpoint` の値を控えておいてください。
+`chapter2/` 側の資材で SQL Server を起動し、Jaffle Shop のデータを投入します。
 
 ```sh
-aws cloudformation describe-stacks \
-  --stack-name dbt-book-ch2 \
-  --query 'Stacks[0].Outputs'
+cd ../chapter2
+docker compose up -d
+
+# 起動確認（sqlserver が healthy、mssql-init が exited(0) になれば完了）
+docker compose ps
+
+# Jaffle Shop の CSV を取得して SQL Server にロード
+uv run --with pyodbc --python 3.12 python utils/load_raw_data.py
+
+cd ../chapter2-completed
 ```
 
-## 2. 依存パッケージのインストールと raw データのロード
+完了すると、`dbt_demo` データベースの `jaffle_shop_ch2_raw` スキーマに次の 3 テーブルが作成されます。
 
-`uv sync` でロックファイルどおりに依存パッケージをインストールし、raw データを Redshift にロードします。
+```
+jaffle_shop_ch2_raw.raw_customers …    935 行
+jaffle_shop_ch2_raw.raw_orders    … 61,948 行
+jaffle_shop_ch2_raw.raw_items     … 90,900 行
+```
+
+## 2. 依存パッケージのインストール
+
+`uv sync` でロックファイルどおりに依存パッケージ（dbt-core / dbt-sqlserver）をインストールします。
 
 ```sh
-# 依存パッケージのインストール（dbt-core / dbt-redshift / boto3）
 uv sync
-
-# Jaffle Shop の CSV を取得し、S3 経由で Redshift にロード
-uv run python utils/load_raw_data.py
 ```
-
-完了すると、Redshift の `dev.jaffle_shop_ch2_raw` スキーマに `raw_customers` / `raw_orders` / `raw_items` の 3 テーブルが作成されます。
 
 ## 3. dbt プロジェクトの実行
 
-dbt プロジェクトのディレクトリに移動し、接続情報を用意します。`.env.sample` をコピーして `.env` を作り、`DBT_REDSHIFT_HOST` に手順 1 で控えた `RedshiftEndpoint` の値を設定してください（`AWS_PROFILE` と `DBT_PROFILES_DIR` は既定値のままで動きます）。
-
 ```sh
-# macOS / Linux
 cd dbt_project
-cp .env.sample .env
-```
+export DBT_PROFILES_DIR=$PWD   # PowerShell では $env:DBT_PROFILES_DIR = $PWD
 
-```powershell
-# Windows (PowerShell)
-cd dbt_project
-Copy-Item .env.sample .env
-```
-
-エディタで `.env` を開き、`DBT_REDSHIFT_HOST` を `RedshiftEndpoint` の値に書き換えます。続いて、`.env` を `uv run` に読み込ませるため、環境変数 `UV_ENV_FILE` を設定します。これにより、以降は `uv run dbt ...` を実行するだけで `.env` が自動的に読み込まれます。
-
-```sh
-# macOS / Linux (bash / zsh)
-export UV_ENV_FILE="$PWD/.env"
-```
-
-```powershell
-# Windows (PowerShell)
-$env:UV_ENV_FILE = "$PWD\.env"
-```
-
-> [!NOTE]
-> `UV_ENV_FILE` はターミナルのセッションごとに設定が必要です。ターミナルを開き直した場合は、`dbt_project/` に移動して再度設定してください。
-
-接続を確認し、全モデルをビルドします。
-
-```sh
 # 接続確認
-uv run dbt debug
+uv run --project .. dbt debug
 
-# 全モデルの実行
-uv run dbt run
+# 全モデルの実行とテスト
+uv run --project .. dbt build
 ```
 
-`dbt run` が `Completed successfully` で終わると、`jaffle_shop_ch2_dev` スキーマに staging の 3 ビューと marts の 2 テーブル（`orders` / `customers`）が作成されます。
+`Done. PASS=5 WARN=0 ERROR=0 SKIP=0` で終わると、`jaffle_shop_ch2_dev` スキーマに staging の 3 ビューと marts の 2 テーブル（`orders` / `customers`）が作成されます。
+
+結果を確認します。
+
+```sh
+docker exec -it dbt_jaffle_shop_mssql /opt/mssql-tools18/bin/sqlcmd \
+  -S localhost -U dbt_user -P 'dbtP@ssw0rd!' -d dbt_demo -C -I \
+  -Q "SELECT COUNT(*) AS customers, SUM(number_of_orders) AS orders FROM jaffle_shop_ch2_dev.customers"
+```
+
+`customers = 935` / `orders = 61948` が返れば成功です。
 
 > [!TIP]
-> `dbt debug` でタイムアウトや `Connection refused` が出る場合は、CloudFormation の `AllowedCidrIp` に渡したグローバル IP が現在の IP と一致しているかを確認してください。IP が変わっている場合は、手順 1 の `aws cloudformation deploy` を再実行します。
-> `ExpiredToken` が出る場合は、`aws login --profile dbt-book` を再実行してください。
+> `Login timeout expired` が出る場合は、`docker compose ps`（`chapter2/` 直下）で SQL Server が healthy になっているかを確認してください。
+> `Library not loaded: ... libodbc.2.dylib` が出る場合は、ODBC ドライバが入っていません。
+> `SSL Provider: The certificate chain was issued by an authority that is not trusted` が出る場合は、`profiles.yml` の `trust_cert: true` が抜けています。
+
+## 社内の Windows サーバへ向ける
+
+`profiles.yml` の `prod` ターゲットは、**モデルを一切変えずに接続先だけを環境変数で差し替える**構成にしています。
+
+```sh
+export DBT_HOST=sqlserver.example.local
+export DBT_DATABASE=dbt_demo
+export DBT_SCHEMA=jaffle_shop_ch2_dev
+export DBT_USER=dbt_user
+export DBT_PASSWORD='...'
+
+uv run --project .. dbt build --target prod
+```
+
+Windows サーバ上で実行し、実行ユーザーの権限でそのまま接続する（Windows 統合認証）場合は、`profiles.yml` の `prod` から `user` / `password` を削除して `windows_login: true` を有効にしてください。社内の Windows + SQL Server 運用ではこちらが一般的です。
 
 ## ビルド成果物のクリーンアップ
 
-`target/` や `dbt_packages/` などの生成物を削除するには、`dbt_project/` 直下で次を実行します。
-
 ```sh
-uv run dbt clean
+uv run --project .. dbt clean
 ```
 
 ## ハンズオンのクリーンアップ
 
-ハンズオンで作成した AWS リソースを削除します。直前の手順に続けて、`dbt_project/` 直下から実行します。
+クラウドリソースは使っていないため、コンテナを止めるだけで完了します。課金は発生しません。
 
 ```sh
-uv run python ../utils/delete_resources.py
+cd ../../chapter2
+docker compose down      # 停止（データは残る）
+docker compose down -v   # データごと破棄
 ```
-
-スクリプトを実行すると削除対象のリソース一覧が表示され、確認プロンプトで `y` を入力すると一括で削除されます（デフォルトはキャンセル）。削除対象は以下のとおりです。
-
-- CloudFormation スタック `dbt-book-ch2`（スタック内で作成された Redshift Serverless、VPC、IAM ロール、S3 バケットなどを含む）
-- Secrets Manager シークレット `dbt-book-ch2-redshift-admin`（`--force-delete-without-recovery` により即時削除）
 
 ## 関連ディレクトリ
 

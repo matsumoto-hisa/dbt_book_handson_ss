@@ -2,9 +2,14 @@
 
 ## 概要
 
-dbt Labs が提供する Jaffle Shop（架空のフードショップ）のサンプルデータを使い、`dbt init` から dbt プロジェクトを作り、モデルのビルドまでを、書籍本編の流れに沿って手を動かしながら構築します。データウェアハウスには Amazon Redshift Serverless を使用し、`dbt-redshift` adapter から IAM 認証で接続します。
+dbt Labs が提供する Jaffle Shop（架空のフードショップ）のサンプルデータを使い、`dbt init` から dbt プロジェクトを作り、モデルのビルドまでを、書籍本編の流れに沿って手を動かしながら構築します。データウェアハウスには **ローカルの Docker 上で動く Microsoft SQL Server 2022** を使用し、`dbt-sqlserver` adapter から接続します。
 
-このディレクトリには、AWS リソースを作成する CloudFormation テンプレートと、raw データをロードする Python スクリプトだけが含まれています。dbt プロジェクト本体（`dbt_project/`）は、本 README の手順に従ってご自身で作成します。
+> [!NOTE]
+> 書籍本編では Amazon Redshift Serverless を使いますが、本リポジトリは
+> **社内の Windows Server + SQL Server 運用を見据え、クラウドを使わずローカルで完結する構成**に
+> 差し替えています。AWS アカウントは不要です。投入されるデータと dbt の学習内容は書籍と同じです。
+
+このディレクトリには、SQL Server を起動する Compose 定義と、raw データをロードする Python スクリプトだけが含まれています。dbt プロジェクト本体（`dbt_project/`）は、本 README の手順に従ってご自身で作成します。
 
 本 README の各手順の見出しは、書籍本編「dbt をはじめよう」の対応する節に合わせています。書籍を読み進めながら、各手順のコマンドとコピー & ペースト用のコードを実行してください。各手順の解説は書籍にあるため、本 README には最小限の説明のみを記します。完成済みプロジェクトを動かすだけでよい場合は、[`chapter2-completed/`](../chapter2-completed/README.md) を参照してください。
 
@@ -15,96 +20,131 @@ dbt Labs が提供する Jaffle Shop（架空のフードショップ）のサ�
 ```
 chapter2/
 ├── README.md
-├── cloudformation/
-│   └── redshift-serverless.yaml    # 第 2 章用の AWS リソース（Redshift Serverless / S3 バケット / VPC など）
-└── utils/                          # raw データのロードと AWS リソース削除用スクリプト
-    ├── load_raw_data.py            # Jaffle Shop の CSV を取得し、S3 経由で Redshift に COPY ロード
-    ├── delete_resources.py         # CloudFormation スタックと関連リソースを一括削除
-    └── _common.py                  # 上記スクリプトで共通に使うヘルパー
+├── compose.yml                     # SQL Server 2022 と初期化コンテナ
+├── init-scripts/
+│   └── 00_database.sql             # データベース・dbt 用ログイン・スキーマの作成
+└── utils/
+    └── load_raw_data.py            # Jaffle Shop の CSV を取得し、SQL Server にロード
 ```
 
 uv プロジェクトの定義（`pyproject.toml` / `uv.lock` / `.python-version`）と dbt プロジェクト本体（`dbt_project/`）は、手順 3・4 でこのディレクトリ直下に作成します。
 
 ## 前提条件
 
-uv・AWS CLI のインストール、`dbt-book` プロファイルの作成、環境変数 `AWS_PROFILE` と `AWS_DEFAULT_REGION` の設定は、[ハンズオン共通のセットアップ](../README.md#共通の前提条件)にまとめています。まだの場合は先に済ませてください。
-以降のコマンドは `AWS_PROFILE=dbt-book`、`AWS_DEFAULT_REGION=ap-northeast-1` を設定した状態で実行します（未設定なら共通のセットアップを参照）。
+### 1. Docker
+
+[Docker Desktop](https://docs.docker.com/get-started/get-docker/) など、`docker compose` が実行できる環境が必要です。
+
+**Apple Silicon の Mac では Rosetta の有効化が必須です。** `mcr.microsoft.com/mssql/server` に arm64 ビルドは存在しないため、amd64 イメージを Rosetta で動かします。
+
+**Docker Desktop → Settings → General →「Use Rosetta for x86_64/amd64 emulation」を ON** にして Docker Desktop を再起動してください。有効にしないと、コンテナは起動直後に次のエラーで即死します。
+
+```
+sqlservr: Invalid mapping of address 0x... in reserved address space below 0x400000000000.
+```
+
+> Intel Mac / Windows / Linux ではこの設定は不要です。
+
+また SQL Server は 1 インスタンスあたり 2GB 程度のメモリを要求します。ほかの章の環境を起動したままだと
+`リソース プール 'default' でクエリ実行のためのメモリ リソースを待機中にタイムアウトが発生しました`
+で失敗するため、使わない章は `docker compose down` で止めてください。
+
+### 2. ODBC ドライバ
+
+dbt から SQL Server へ接続するには、Python の `pyodbc` が呼び出す ODBC ドライバが**ホスト側**に必要です。コンテナの中には入っていません。
+
+```sh
+# macOS
+brew install unixodbc
+HOMEBREW_ACCEPT_EULA=Y brew install microsoft/mssql-release/msodbcsql18 microsoft/mssql-release/mssql-tools18
+```
+
+Windows の場合は [Microsoft ODBC Driver for SQL Server](https://learn.microsoft.com/sql/connect/odbc/download-odbc-driver-for-sql-server) をインストールしてください。
+
+入れずに `dbt debug` を実行すると、次のように「接続情報が誤っている」ようにしか見えないエラーが出ます。原因は資格情報ではなくドライバの不在です。
+
+```
+Library not loaded: /opt/homebrew/opt/unixodbc/lib/libodbc.2.dylib
+```
+
+### 3. uv
+
+uv のインストールは[ハンズオン共通のセットアップ](../README.md#共通の前提条件)にまとめています。
 
 本章は dbt プロジェクトを 1 から構築するため、ほかの章と違って `uv sync` で始めません。Python 環境の作成（`uv init`）と dbt のインストール（`uv add`）も、手順の一部として進めます。
 
 以降では、特に断りがない限り本ディレクトリ（`chapter2/`）直下でコマンドを実行します。
 
-## 1. AWS リソースの作成
-
-ローカル PC のグローバル IP を確認し、その CIDR を `AllowedCidrIp` パラメータに渡してデプロイします。
+## 1. SQL Server の起動
 
 ```sh
-# macOS / Linux
-MY_IP=$(curl -s https://checkip.amazonaws.com)
-echo "${MY_IP}"
+docker compose up -d
 
-aws cloudformation deploy \
-  --template-file cloudformation/redshift-serverless.yaml \
-  --stack-name dbt-book-ch2 \
-  --capabilities CAPABILITY_NAMED_IAM \
-  --parameter-overrides AllowedCidrIp="${MY_IP}/32"
+# 起動確認（sqlserver が healthy、mssql-init が exited(0) になれば完了）
+docker compose ps
+docker compose logs mssql-init
 ```
 
-```powershell
-# Windows (PowerShell)
-$MY_IP = (Invoke-RestMethod -Uri https://checkip.amazonaws.com).Trim()
-Write-Host $MY_IP
+SQL Server の公式イメージには PostgreSQL の `docker-entrypoint-initdb.d` に相当する初期化フックがありません。そのため `mssql-init` という使い捨てコンテナを別に用意し、SQL Server が healthy になってから `init-scripts/00_database.sql` を流しています。ここで作られるものは次のとおりです。
 
-aws cloudformation deploy `
-  --template-file cloudformation/redshift-serverless.yaml `
-  --stack-name dbt-book-ch2 `
-  --capabilities CAPABILITY_NAMED_IAM `
-  --parameter-overrides AllowedCidrIp="$MY_IP/32"
-```
+| 対象 | 内容 |
+| --- | --- |
+| データベース `dbt_demo` | 照合順序 `Japanese_CI_AS` |
+| ログイン / ユーザー `dbt_user` | パスワード `dbtP@ssw0rd!`。ハンズオン用途のため `db_owner` |
+| スキーマ `jaffle_shop_ch2_raw` | raw テーブルの置き場所 |
+| スキーマ `jaffle_shop_ch2_dev` | dbt がモデルを作る先 |
+
+接続情報は次のとおりです。手順 4 の `dbt init` で入力します。
+
+| 項目 | 値 |
+| --- | --- |
+| server | `localhost` |
+| port | `1436` |
+| database | `dbt_demo` |
+| schema | `jaffle_shop_ch2_dev` |
+| user | `dbt_user` |
+| password | `dbtP@ssw0rd!` |
 
 > [!NOTE]
-> 本ハンズオンでは学習効率を優先し、Redshift Serverless をパブリックサブネットに配置して、グローバル IP からポート 5439 への接続を許可しています。実運用では、Redshift Serverless をプライベートサブネットに配置し、踏み台サーバーや VPN / Direct Connect、または同一 VPC 内の dbt 実行基盤（ECS / CodeBuild / Airflow など）からのみアクセスを許可する構成が一般的です。
-
-スタックの作成には 5〜10 分ほどかかります。完了したら、以降の手順で参照する出力値を確認します。
-
-```sh
-aws cloudformation describe-stacks \
-  --stack-name dbt-book-ch2 \
-  --query 'Stacks[0].Outputs'
-```
-
-主な出力値は次のとおりです。
-
-| 出力キー | 内容 |
-| --- | --- |
-| `RedshiftEndpoint` | ワークグループのエンドポイント（ホスト名）。手順 4 の `dbt init` で `host` に入力します。 |
-| `RedshiftDatabaseName` | 既定のデータベース名。常に `dev` で、手順 4 の `dbt init` で `dbname` に入力します。 |
-| `LandingBucketName` | raw CSV をアップロードする S3 バケット名。`load_raw_data.py` が自動で取得します。 |
-| `RedshiftS3RoleArn` | Redshift が S3 を読むための IAM ロール ARN。`COPY` 用に `load_raw_data.py` が自動で取得します。 |
-| `RedshiftWorkgroupName` | Redshift Data API の発行先ワークグループ名。`load_raw_data.py` が自動で取得します。 |
-
-自分で控えておくのは、ホスト名の `RedshiftEndpoint` だけで十分です。残りはスクリプトが Outputs から自動で取得します。
+> ポートを既定の 1433 ではなく **1436** にしているのは、第 4 章（1433）・第 5 章（1434）・付録 A（1435）の環境と同時に起動できるようにするためです。
+>
+> `docker compose down`（`-v` なし）で止めた場合、次の `up -d` では初期化コンテナが「初期化済み」と判断して何もしません（`==> already initialized; skipping` と出ます）。データを作り直したいときは `docker compose down -v` を使ってください。
 
 ## 2. ソースデータの準備
 
-Jaffle Shop の CSV を取得し、S3 経由で Redshift にロードします。
+Jaffle Shop の CSV を取得し、SQL Server にロードします。
 
 ```sh
-uv run --with boto3 --python 3.12 python utils/load_raw_data.py
+uv run --with pyodbc --python 3.12 python utils/load_raw_data.py
 ```
 
 > [!NOTE]
-> `load_raw_data.py` は AWS SDK の boto3 を使います。この時点ではまだ dbt をインストールしていないため、`--with boto3` で一時的に boto3 を補って実行します。手順 3 で dbt をインストールした後は、`uv run python utils/load_raw_data.py` でも実行できます（boto3 は dbt-redshift に同梱されます）。
+> `load_raw_data.py` は `pyodbc` を使います。この時点ではまだ dbt をインストールしていないため、`--with pyodbc` で一時的に補って実行します。手順 3 で dbt をインストールした後は、`uv run python utils/load_raw_data.py` でも実行できます（`pyodbc` は `dbt-sqlserver` に同梱されます）。
 
 `utils/load_raw_data.py` は次の処理をまとめて実行します。
 
 1. Jaffle Shop の CSV を `jaffle-data/` に取得（既に存在する場合はスキップ）
-2. CloudFormation スタックの Outputs から S3 バケット名・IAM ロール ARN・ワークグループ名を取得
-3. `jaffle-data/` 配下の CSV を `s3://<バケット>/raw/` にアップロード
-4. Redshift Data API で `CREATE SCHEMA` / `DROP TABLE` / `CREATE TABLE` / `COPY` を発行
-5. ステートメントの完了を待機
+2. ローカルの SQL Server に接続
+3. `jaffle_shop_ch2_raw` スキーマに `raw_customers` / `raw_orders` / `raw_items` を再作成
+4. CSV を読み込んで一括 INSERT
 
-完了すると、Redshift の `dev.jaffle_shop_ch2_raw` スキーマに `raw_customers` / `raw_orders` / `raw_items` の 3 テーブルが作成されます。ロード結果は、Redshift Query Editor v2 でワークグループ `dbt-book-ch2-wg` に接続し、`dev` → `jaffle_shop_ch2_raw` を開くと確認できます。
+完了すると、次の 3 テーブルが作成されます。
+
+```
+jaffle_shop_ch2_raw.raw_customers …    935 行
+jaffle_shop_ch2_raw.raw_orders    … 61,948 行
+jaffle_shop_ch2_raw.raw_items     … 90,900 行
+```
+
+ロード結果は `sqlcmd` で確認できます。
+
+```sh
+docker exec -it dbt_jaffle_shop_mssql /opt/mssql-tools18/bin/sqlcmd \
+  -S localhost -U dbt_user -P 'dbtP@ssw0rd!' -d dbt_demo -C -I \
+  -Q "SELECT TOP 5 * FROM jaffle_shop_ch2_raw.raw_customers"
+```
+
+GUI が欲しい場合は [Azure Data Studio](https://learn.microsoft.com/sql/azure-data-studio/) か VS Code の SQL Server 拡張から `localhost,1436` / `dbt_user` / `dbtP@ssw0rd!` で接続してください（自己署名証明書のため「サーバー証明書を信頼する」を有効にする必要があります）。
 
 ## 3. dbt のインストール
 
@@ -117,30 +157,28 @@ uv python pin 3.12
 
 `--bare` は、Python パッケージ配布用の雛形ファイルを生成せず、`pyproject.toml` だけを作成するオプションです。dbt のように、ツールの実行環境として uv を使う用途に向いています。
 
-dbt-core と dbt-redshift adapter を依存関係として追加します。
+dbt-core と dbt-sqlserver adapter を依存関係として追加します。
 
 ```sh
-uv add "dbt-core>=1.11,<1.12" "dbt-redshift>=1.10,<1.11"
+uv add "dbt-core>=1.11,<1.12" "dbt-sqlserver>=1.11,<1.12"
 ```
 
-執筆時点で最新の `dbt-core` 1.11 系と `dbt-redshift` 1.10 系を使います。`>=1.11,<1.12` は、パッチ更新は取り込みつつ、次のマイナーバージョンには自動で上げない指定です。
+`>=1.11,<1.12` は、パッチ更新は取り込みつつ、次のマイナーバージョンには自動で上げない指定です。
 
-`pyproject.toml` と `uv.lock` が作成され、`.venv/` に dbt-core・dbt-redshift とその依存パッケージがインストールされます。バージョンを確認します。
+`pyproject.toml` と `uv.lock` が作成され、`.venv/` に dbt-core・dbt-sqlserver とその依存パッケージがインストールされます。バージョンを確認します。
 
 ```sh
 uv run dbt --version
 ```
 
-コアエンジンと adapter のバージョンが表示されれば成功です。`postgres` が同時に表示されるのは、`dbt-redshift` が内部で `dbt-postgres` を利用しているためです。
+コアエンジンと adapter のバージョンが表示されれば成功です。
 
 ```
 Core:
-  - installed: 1.11.12
-  - latest:    1.11.12 - Up to date!
+  - installed: 1.11.14
 
 Plugins:
-  - redshift: 1.10.2 - Up to date!
-  - postgres: 1.10.2 - Up to date!
+  - sqlserver: 1.11.1 - Up to date!
 ```
 
 ## 4. dbt プロジェクトの初期化
@@ -151,35 +189,40 @@ Plugins:
 uv run dbt init dbt_project
 ```
 
-`dbt init` は、`dbt_project/` サブディレクトリに雛形一式を作成したあと、接続先を対話的に問い合わせます。Redshift Serverless を使うため、以下の値を入力します。
+`dbt init` は、`dbt_project/` サブディレクトリに雛形一式を作成したあと、接続先を対話的に問い合わせます。手順 1 で起動した SQL Server を使うため、以下の値を入力します。
 
-- Which database would you like to use?: `1`（redshift）
-- host: 手順 1 の `RedshiftEndpoint` の値（例: `dbt-book-ch2-wg.<account>.<region>.redshift-serverless.amazonaws.com`）
-- port: `5439`（Enter で既定値）
-- user: `placeholder`（IAM 認証では使われませんが、空欄では通らないため任意の文字列を入力）
-- authentication method: `2`（iam）
-- dbname: `dev`
+- Which database would you like to use?: `sqlserver`（選択肢の番号は環境によって変わるため、表示された一覧から選ぶ）
+- server: `localhost`
+- port: `1436`
+- database: `dbt_demo`
 - schema: `jaffle_shop_ch2_dev`
 - threads: `4`
+- authentication: `sql`
+- user: `dbt_user`
+- password: `dbtP@ssw0rd!`
 
-入力を終えると、接続プロファイルが `~/.dbt/profiles.yml` に書き出されます。生成された内容は次のようになります。
+入力を終えると、接続プロファイルが `~/.dbt/profiles.yml` に書き出されます。ただし **ローカルコンテナは自己署名証明書のため、生成されたままでは接続できません。** `~/.dbt/profiles.yml` を開き、`encrypt` と `trust_cert` を次のように追記してください。
 
 ```yaml
 dbt_project:
   outputs:
     dev:
-      dbname: dev
-      host: dbt-book-ch2-wg.<account>.<region>.redshift-serverless.amazonaws.com
-      method: iam
-      port: 5439
+      type: sqlserver
+      driver: ODBC Driver 18 for SQL Server
+      server: localhost
+      port: 1436
+      database: dbt_demo
       schema: jaffle_shop_ch2_dev
+      user: dbt_user
+      password: dbtP@ssw0rd!
+      encrypt: true
+      trust_cert: true   # ローカルの自己署名証明書を信頼する
       threads: 4
-      type: redshift
-      user: placeholder
   target: dev
 ```
 
-IAM 認証では、`AWS_PROFILE` で指定した AWS プロファイルの一時クレデンシャルが接続に使われます。
+> [!NOTE]
+> `trust_cert: true` は**ローカル検証のための設定**です。社内サーバへ向けるときは、正式な証明書を入れたうえで `trust_cert: false` にしてください。
 
 `dbt init` が生成するファイル・ディレクトリは次のとおりです。
 
@@ -216,10 +259,11 @@ uv run dbt debug
 すべてのチェックで `OK` が表示され、最後に `All checks passed!` が出力されれば接続成功です。
 
 > [!TIP]
-> `Connection test` でタイムアウトや `Connection refused` が出る場合は、CloudFormation の `AllowedCidrIp` に渡したグローバル IP が現在の IP と一致しているかを確認してください。IP が変わっている場合は、`MY_IP=$(curl -s https://checkip.amazonaws.com)` で取得し直したうえで、手順 1 の `aws cloudformation deploy` を再実行します。
-> `ExpiredToken` が出る場合は、`aws login --profile dbt-book` を再実行してください。
+> `Login timeout expired` が出る場合は、`docker compose ps` で SQL Server が healthy になっているかを確認してください。
+> `Library not loaded: ... libodbc.2.dylib` が出る場合は、前提条件の ODBC ドライバが入っていません。
+> `SSL Provider: The certificate chain was issued by an authority that is not trusted` が出る場合は、`profiles.yml` の `trust_cert: true` が抜けています。
 
-続いて、最小構成のモデルを 1 つ作成し、dbt から Redshift にテーブルを作成できることを確認します。`dbt_project/models/sample.sql` を作成します。
+続いて、最小構成のモデルを 1 つ作成し、dbt から SQL Server にテーブルを作成できることを確認します。`dbt_project/models/sample.sql` を作成します。
 
 ```sql
 -- models/sample.sql
@@ -300,7 +344,7 @@ from {{ source('jaffle_shop', 'raw_customers') }}
 uv run dbt run --select sample
 ```
 
-source の疎通が確認できたら、`sample.sql` は不要なので削除します。Redshift 上の `sample` テーブルは残るため、必要に応じて Query Editor v2 から `drop table jaffle_shop_ch2_dev.sample;` で削除してください。
+source の疎通が確認できたら、`sample.sql` は不要なので削除します。SQL Server 上の `sample` テーブルは残るため、必要に応じて `drop table jaffle_shop_ch2_dev.sample;` で削除してください。
 
 ## 7. staging レイヤーの構築
 
@@ -699,16 +743,16 @@ uv run dbt clean
 
 ## ハンズオンのクリーンアップ
 
-ハンズオンで作成した AWS リソースを削除します。直前の手順に続けて、`dbt_project/` 直下から実行します。
+クラウドリソースは使っていないため、コンテナを止めるだけで完了します。課金は発生しません。
 
 ```sh
-uv run python ../utils/delete_resources.py
+cd ..                    # chapter2/ 直下へ戻る
+docker compose down      # 停止（データは残る）
+docker compose down -v   # データごと破棄
 ```
 
-スクリプトを実行すると削除対象のリソース一覧が表示され、確認プロンプトで `y` を入力すると一括で削除されます（デフォルトはキャンセル）。削除対象は以下のとおりです。
-
-- CloudFormation スタック `dbt-book-ch2`（スタック内で作成された Redshift Serverless、VPC、IAM ロール、S3 バケットなどを含む）
-- Secrets Manager シークレット `dbt-book-ch2-redshift-admin`（`--force-delete-without-recovery` により即時削除）
+ダウンロードした CSV（`jaffle-data/`）や dbt の生成物（`logs/`・`dbt_project/target/`）は
+不要になったら手で削除してください。
 
 ## 関連ディレクトリ
 
