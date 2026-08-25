@@ -1,13 +1,42 @@
+# 第 2 章ハンズオン用の dbt プロファイル（SQL Server）。
+#
+#   dev  : ローカルの Docker（chapter2/compose.yml）上の SQL Server
+#   prod : 社内の Windows サーバ上の SQL Server（環境変数で切り替え）
+#
+# dev と prod でモデルは一切変えず、接続先だけを環境変数で差し替える構成にしている。
+# ローカルで通ったものをそのまま Windows サーバへ持っていけるようにするため。
 dbt_project:
+  target: dev
   outputs:
     dev:
-      dbname: dev
-      host: "{{ env_var('DBT_REDSHIFT_HOST') }}"
-      method: iam
-      port: 5439
+      type: sqlserver
+      driver: "ODBC Driver 18 for SQL Server"
+      server: localhost
+      port: 1436
+      database: dbt_demo
       schema: jaffle_shop_ch2_dev
+      user: dbt_user
+      password: "dbtP@ssw0rd!"
+      # ローカルコンテナは自己署名証明書のため、Driver 18 の既定（Encrypt=yes）のままだと
+      # 証明書検証で必ず失敗する。ローカル限定で信頼する。
+      encrypt: true
+      trust_cert: true
       threads: 4
-      type: redshift
-      user: placeholder # IAM 認証時は無視されるが YAML フィールドとしては必須
-      iam_profile: "{{ env_var('AWS_PROFILE') }}"
-  target: dev
+
+    prod:
+      type: sqlserver
+      driver: "{{ env_var('DBT_DRIVER', 'ODBC Driver 18 for SQL Server') }}"
+      server: "{{ env_var('DBT_HOST') }}"
+      port: "{{ env_var('DBT_PORT', '1433') | int }}"
+      database: "{{ env_var('DBT_DATABASE', 'dbt_demo') }}"
+      schema: "{{ env_var('DBT_SCHEMA', 'jaffle_shop_ch2_dev') }}"
+      # --- SQL 認証を使う場合（既定） ---
+      user: "{{ env_var('DBT_USER') }}"
+      password: "{{ env_var('DBT_PASSWORD') }}"
+      # --- Windows 統合認証を使う場合は上の user / password を消して以下を有効化する ---
+      #   Windows サーバ上で dbt を実行し、実行ユーザーの権限でそのまま接続する構成。
+      #   社内の Windows + SQL Server 運用ではこちらが一般的。
+      # windows_login: true
+      encrypt: true
+      trust_cert: "{{ env_var('DBT_TRUST_CERT', 'true') | lower == 'true' }}"
+      threads: 4

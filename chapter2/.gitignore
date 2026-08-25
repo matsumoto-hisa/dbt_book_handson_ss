@@ -1,2 +1,12 @@
 .venv/
+
+# 手順 2 でダウンロードする Jaffle Shop の CSV
 jaffle-data/
+
+# 手順 3（uv init / uv add）と手順 4（dbt init）で読者が作成するもの。
+# リポジトリには含めず、ハンズオンの中で自分の手で作る。
+.python-version
+pyproject.toml
+uv.lock
+dbt_project/
+logs/

@@ -1,8 +1,0 @@
-.claude/
-.env
-.venv/
-logs/
-target/
-dbt_packages/
-.user.yml
-jaffle-data/
