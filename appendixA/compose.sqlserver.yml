@@ -1,0 +1,94 @@
+# appendixA を SQL Server で動かすための Compose 定義（PostgreSQL 版 compose.yml と併存可能）
+#
+#   起動: docker compose -f compose.sqlserver.yml up -d
+#   停止: docker compose -f compose.sqlserver.yml down
+#   破棄: docker compose -f compose.sqlserver.yml down -v
+#
+# Apple Silicon (arm64) の Mac で動かす場合の前提:
+#   mcr.microsoft.com/mssql/server に arm64 ビルドは存在しないため、
+#   Docker Desktop の Settings > General > "Use Rosetta for x86_64/amd64 emulation"
+#   を有効にしたうえで platform: linux/amd64 で動かす。
+#   これを有効にしていないと sqlservr が
+#   "Invalid mapping of address ... in reserved address space" で即死する。
+services:
+  sqlserver:
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    platform: linux/amd64
+    container_name: dbt_zakka_mall_apdx_mssql
+    environment:
+      ACCEPT_EULA: "Y"
+      MSSQL_SA_PASSWORD: "dbtP@ssw0rd!"
+      MSSQL_PID: "Developer"
+      # 日本語データを扱うため日本語照合順序を既定にする。
+      # 併せて DDL 側は NVARCHAR + N'...' リテラルで統一しているので、
+      # 照合順序に関わらず日本語は壊れない。
+      MSSQL_COLLATION: "Japanese_CI_AS"
+      # 言語 ID を日本語(1041)にする。エラーメッセージが日本語で出るため読みやすい。
+      # 注意: 曜日番号はこの設定に依存させていない。datepart(weekday, ...) は
+      #       SET DATEFIRST の影響を受けてずれるため、モデル側では日曜である
+      #       1900-01-07 起点の datediff(day, ...) % 7 で算出している。
+      #       この設定を消しても曜日の計算結果は変わらない。
+      MSSQL_LCID: "1041"
+    ports:
+      - "1435:1433"
+    volumes:
+      - dbt_apdx_mssql_data:/var/opt/mssql
+    healthcheck:
+      # compose は healthcheck 内でも変数を展開してしまうため、パスワードは直書きする。
+      # 変数参照にすると空文字で接続を試み、いつまでも unhealthy のままになる。
+      test: ["CMD-SHELL", "/opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P 'dbtP@ssw0rd!' -C -Q 'SELECT 1' || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 20s
+    networks:
+      - dbt_apdx_mssql_network
+
+  # SQL Server の公式イメージには docker-entrypoint-initdb.d 相当の初期化フックが無いため、
+  # 起動完了を待ってから初期化スクリプトを順番に流す使い捨てコンテナを別に用意する。
+  mssql-init:
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    platform: linux/amd64
+    container_name: dbt_zakka_mall_apdx_mssql_init
+    depends_on:
+      sqlserver:
+        condition: service_healthy
+    environment:
+      MSSQL_SA_PASSWORD: "dbtP@ssw0rd!"
+    volumes:
+      - ./init-scripts-sqlserver:/init:ro
+    # YAML の折り畳みブロック(>)は改行を空白に潰すため、# コメントが後続行を巻き込む。
+    # 必ずリテラルブロック(|)を使うこと。
+    entrypoint:
+      - /bin/bash
+      - -c
+      - |
+        set -e
+        # -I = SET QUOTED_IDENTIFIER ON。sqlcmd の既定は OFF だが、
+        #      計算列 PERSISTED とフィルター選択されたインデックスの作成には ON が必須。
+        SQLCMD="/opt/mssql-tools18/bin/sqlcmd -S sqlserver -U sa -P $$MSSQL_SA_PASSWORD -C -b -I"
+        # down（-v なし）で停止した場合、名前付きボリュームにデータが残ったまま
+        # 次の up でこのコンテナが再実行される。その状態で 01_ddl.sql を流すと
+        # 「データベースに 'customer' という名前のオブジェクトが既に存在します」で落ちる。
+        # 初期化済みかどうかを実際のテーブルの有無で判定し、済んでいれば何もしない。
+        ALREADY=$$($$SQLCMD -h -1 -W -Q "SET NOCOUNT ON; IF DB_ID(N'dbt_demo') IS NULL SELECT 0 ELSE SELECT CASE WHEN OBJECT_ID(N'dbt_demo.zakka_mall.customer') IS NULL THEN 0 ELSE 1 END" | tr -d '[:space:]')
+        if [ "$$ALREADY" = "1" ]; then
+          echo "==> already initialized; skipping"
+          exit 0
+        fi
+        for f in /init/*.sql; do
+          echo "==> applying $$f"
+          $$SQLCMD -i "$$f"
+        done
+        echo "==> init complete"
+    restart: "no"
+    networks:
+      - dbt_apdx_mssql_network
+
+volumes:
+  dbt_apdx_mssql_data:
+    driver: local
+
+networks:
+  dbt_apdx_mssql_network:
+    driver: bridge

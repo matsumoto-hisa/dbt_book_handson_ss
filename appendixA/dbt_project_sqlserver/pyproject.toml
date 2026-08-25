@@ -1,0 +1,16 @@
+[project]
+name = "dbt-project-apdx-sqlserver"
+version = "0.1.0"
+description = "dbt hands-on appendix A (SQL Server)"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "dbt-core>=1.11.8,<1.12.0",
+    # dbt-metricflow は SQL Server に対応していないため、SQL Server 版では導入しない。
+    # MetricFlow の対応エンジンは BigQuery / DuckDB / Redshift / Postgres /
+    # Snowflake / Databricks / Trino のみ（metricflow/protocols/sql_client.py の
+    # SqlEngine 列挙で確認）。詳細は README.sqlserver.md を参照。
+    # "dbt-metricflow>=0.13.0,<0.14.0",
+    "dbt-sqlserver>=1.11.1",
+    "sqlfluff-templater-dbt>=4.2.0",
+]

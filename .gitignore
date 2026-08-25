@@ -1,0 +1,17 @@
+# dbt のビルド成果物
+target/
+dbt_packages/
+dbt_internal_packages/
+logs/
+edr_target/
+
+# dbt の匿名利用統計用 ID（環境ごとに生成されるためコミットしない）
+.user.yml
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# ローカルの認証情報や上書き設定
+.env
