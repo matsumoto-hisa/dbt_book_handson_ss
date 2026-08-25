@@ -1,0 +1,7 @@
+target/
+dbt_packages/
+logs/
+.venv/
+edr_target/
+.lightdash-metadata.json
+dbt_internal_packages/

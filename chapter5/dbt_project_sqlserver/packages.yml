@@ -1,0 +1,28 @@
+packages:
+  - package: dbt-labs/dbt_utils
+    version: 1.4.1
+
+  - package: metaplane/dbt_expectations
+    version: 0.10.10
+
+  - package: dbt-labs/codegen
+    version: 0.14.1
+
+  - package: dbt-labs/audit_helper
+    version: 0.14.0
+
+  - package: elementary-data/elementary
+    version: 0.25.0
+
+  # dbt_project_evaluator は SQL Server に対応していないため、SQL Server 版では導入しない。
+  # パッケージ自身の README が対応アダプタを
+  #   BigQuery / Databricks・Spark / PostgreSQL / Redshift / Snowflake / DuckDB / Trino
+  # と明記しており、SQL Server は含まれない。
+  # 実際に導入すると staging/graph 配下のモデルが
+  #   ・列名 'True' が無効（真偽値リテラルの前提）
+  #   ・キーワード 'database' 付近に不適切な構文（予約語のクォート無し）
+  #   ・seed の型 string が見つからない
+  # で失敗する。回避策で通しても本来のチェック結果は得られないため、無効化して扱う。
+  # プロジェクト構造の自動評価を行いたい場合は、PostgreSQL 版の chapter5 で実施すること。
+  # - package: dbt-labs/dbt_project_evaluator
+  #   version: 1.3.2

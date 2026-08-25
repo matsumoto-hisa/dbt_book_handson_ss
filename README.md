@@ -24,6 +24,49 @@
 
 第 1 章・第 8 章・付録 B・付録 C には手を動かすハンズオンがないため、このリポジトリには含めていません。
 
+## SQL Server 版（ローカル・Windows サーバ向け）
+
+書籍本編は PostgreSQL / AWS を前提にしていますが、**Docker を使う章については、
+Mac / Windows のローカル環境で Microsoft SQL Server 2022 を使って実施できる版**を
+併設しています。社内で Windows Server + SQL Server 上に dbt を載せる運用を見据えた構成で、
+`profiles.yml` の接続先を環境変数で差し替えるだけで、ローカルで通したものをそのまま
+社内サーバへ向けられます。
+
+**PostgreSQL 版のファイルには一切手を入れていません。** 両方を同時に起動して比較できます。
+
+| ディレクトリ | SQL Server 版の手順 | 状況 |
+| --- | --- | --- |
+| [`chapter4/`](chapter4/README.sqlserver.md) | 第 4 章 実践的データモデリング | **全機能が動作**（PostgreSQL 版と結果が完全一致することを検証済み） |
+| [`chapter5/`](chapter5/README.sqlserver.md) | 第 5 章 データ品質管理の実践 | **ほぼ全機能が動作**（`dbt-osmosis`・Elementary の `edr report` も動作確認済み。`dbt_project_evaluator` のみ SQL Server 非対応のため除外） |
+| [`appendixA/`](appendixA/README.sqlserver.md) | 付録 A セマンティックレイヤーの紹介 | **ディメンショナルモデルのみ動作**（MetricFlow が SQL Server 非対応。代替案は当該 README を参照） |
+
+第 2 章・第 3 章・第 6 章・第 7 章は Redshift / Athena / MWAA / Amplify を CloudFormation で
+構築する AWS 前提の内容です。SQL Server への「移植」ではなく別アーキテクチャの作り直しに
+なるため、SQL Server 版は用意していません。
+
+### SQL Server 版の前提条件
+
+- **Apple Silicon の Mac では Docker Desktop の Rosetta を有効にする必要があります**
+  （`mcr.microsoft.com/mssql/server` に arm64 ビルドが存在しないため）
+- **ホスト側に ODBC ドライバのインストールが必要です**（`msodbcsql18` / `unixodbc`）
+
+詳しくは [chapter4/README.sqlserver.md](chapter4/README.sqlserver.md#前提条件) を参照してください。
+
+### 移植に使ったツール
+
+`tools/` に、PostgreSQL 版から SQL Server 版を生成・検証するためのスクリプトを置いています。
+
+| スクリプト | 用途 |
+| --- | --- |
+| `tools/pg_to_tsql_data.py` | サンプルデータの `INSERT` 文を T-SQL へ変換する（`N` 接頭辞・`IDENTITY_INSERT`・日付式の読み替え） |
+| `tools/pg_to_tsql_sql.py` | モデル / テスト / マクロの SQL を T-SQL へ変換する。判断が要る構文は変換せず報告する |
+| `tools/check_nonascii_literals.py` | `N` 接頭辞の無い非 ASCII 文字列リテラルを検出する（付け忘れると `?` に化けるが、エラーにならないため気づけない） |
+| `tools/compare_pg_vs_sqlserver.py` | chapter4 の PostgreSQL 版と SQL Server 版の実行結果を突き合わせる |
+| `tools/compare_pg_vs_sqlserver_chapter5.py` | chapter5 について同上 |
+| `tools/compare_pg_vs_sqlserver_appendixa.py` | appendixA について同上 |
+
+いずれも「解釈できない構文は黙って捨てず、必ずエラーで止める」方針で書いています。
+
 ## 共通の前提条件
 
 ハンズオンは大きく分けて、AWS 上にリソースを作る章と、手元の Docker でデータベースを動かす章があります。
@@ -111,6 +154,8 @@ $env:AWS_DEFAULT_REGION = "ap-northeast-1"
 [Docker Desktop](https://docs.docker.com/get-started/get-docker/) など、`docker compose` が実行できる環境をインストールしてください。
 
 各ハンズオンのディレクトリで `docker compose up -d` を実行するとデータベースが起動し、初期化スクリプトでスキーマとサンプルデータが自動投入されます。
+
+PostgreSQL ではなく SQL Server で実施したい場合は、前掲の「SQL Server 版」を参照してください。
 
 ## 各ハンズオンの進め方
 
